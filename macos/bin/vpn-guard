@@ -115,7 +115,9 @@ stage() {
     install -d -o root -g wheel -m 700 "$dir"
     install -o root -g wheel -m 600 "$config" "$dir/vpn-guard.conf"
     if ! profile; then rm -f "$dir/vpn-guard.conf"; rmdir "$dir"; fail 'Invalid configuration.'; fi
-    if ! /usr/bin/clang -std=c11 -Wall -Wextra -Werror -O2 "$source/bin/route-watch.c" -o "$dir/route-watch"; then
+    if [[ -x $source/bin/route-watch ]]; then
+        install -o root -g wheel -m 700 "$source/bin/route-watch" "$dir/route-watch"
+    elif ! /usr/bin/clang -std=c11 -Wall -Wextra -Werror -O2 "$source/bin/route-watch.c" -o "$dir/route-watch"; then
         rm -f "$dir/vpn-guard.conf"; rmdir "$dir"; fail 'Could not build the route watcher.'
     fi
     [[ ! -L /usr/local/sbin && ! -L /usr/local ]] || fail 'Unexpected executable directory symlink.'

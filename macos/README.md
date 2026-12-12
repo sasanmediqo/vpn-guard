@@ -2,6 +2,8 @@
 
 PF and launchd implementation for an isolated Mac with Apple's stock main PF configuration. The guard supports a macOS Network Extension VPN that reports a connected service and exact utun interface through scutil, has a stable VPN-assigned IPv4 address, and uses a pinned IPv4 peer. Route and address checks never probe the internet. The physical uplink and tunnel currently carry IPv4 only under this policy. PF blocks IPv6 on every non-loopback interface.
 
+For setup without Terminal at install time, [open the bundled macOS app](app/README.md). The app groups setup, the timed trial and offline recovery in one window.
+
 For guided staging, connect your VPN and run `./setup.sh` from this directory. Setup checks the reported tunnel and asks for the server IPv4 address, port and protocol. The steps below cover manual staging.
 
 Prepare a private configuration from config/vpn-guard.conf. Connect the VPN and check the service UUID, reported InterfaceName, tunnel IPv4 and the exact transport IP, port and protocol using the VPN client's own profile. Hostname bootstrap, endpoint discovery, LAN exceptions and proxy-only profiles are unsupported.

@@ -5,9 +5,15 @@ umask 077
 
 here=$(cd "$(dirname "$0")" && pwd)
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ -t 0 ]] || fail 'Run this setup in Terminal so it can ask for your VPN server details.'
+detect_only=false
+if [[ ${1:-} == --detect ]]; then detect_only=true; fi
+if ! $detect_only; then
+    [[ -t 0 ]] || fail 'Run this setup in Terminal so it can ask for your VPN server details.'
+fi
 [[ $(uname -s) == Darwin ]] || fail 'Run this setup on macOS.'
-xcode-select -p >/dev/null 2>&1 || fail 'Install the Xcode Command Line Tools with xcode-select --install, then rerun setup.'
+if ! $detect_only; then
+    xcode-select -p >/dev/null 2>&1 || fail 'Install the Xcode Command Line Tools with xcode-select --install, then rerun setup.'
+fi
 
 services=$(scutil --nc list | awk '$2 == "(Connected)" {print $3}')
 count=$(printf '%s\n' "$services" | awk 'NF {n++} END {print n+0}')
@@ -25,6 +31,10 @@ for destination in 1.0.0.1 208.67.222.222; do
     interface=$(route -n get -inet "$destination" 2>/dev/null | awk '$1 == "interface:" {print $2}')
     [[ $interface == "$tunnel" ]] || fail 'The VPN routes could not be verified. Connect a full-tunnel profile and retry.'
 done
+if $detect_only; then
+    printf '%s\n' "$services" "$tunnel" "$addresses"
+    exit 0
+fi
 printf 'Detected VPN tunnel %s with IPv4 address %s. Read the following values from your VPN profile.\n' "$tunnel" "$addresses"
 
 read -r -p 'VPN server IPv4 address: ' peer

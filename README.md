@@ -15,6 +15,12 @@ Clone the repository:
 
 Use a local admin console on a disposable or recoverable system for the first live trial. Have the offline rollback command available before applying firewall changes.
 
+## macOS setup app
+
+[Download the macOS setup app ZIP](https://github.com/sasanmediqo/vpn-guard/releases/download/macos-gui-v0.1.0/VPN-Guard-Setup-macOS.zip) or read the [prerelease notes](https://github.com/sasanmediqo/vpn-guard/releases/tag/macos-gui-v0.1.0). Extract it and open **VPN Guard Setup.app** in Finder.
+
+The graphical setup app groups tunnel detection, installation, a timed safety trial, and restoring internet access in one window. It bundles the route watcher for Apple silicon and Intel, so a person opening the built app does not need developer tools. Use the [app packaging guide](macos/app/README.md) to build it from source. Public distribution requires Developer ID signing and notarization.
+
 ## Guided setup
 
 Connect the VPN before starting. The wizard finds the active tunnel and asks for the server IPv4 address, port and protocol. It stages the files and runs diagnostics. Starting the timed firewall trial is a separate step.
