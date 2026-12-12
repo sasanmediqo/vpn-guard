@@ -4,6 +4,8 @@ A native WFP kill switch for a non-forwarding Windows desktop running OpenVPN Co
 
 ## Build and install
 
+For guided staging, connect OpenVPN and run `.\scripts\Setup.ps1` from an elevated native x64 or ARM64 Visual Studio Tools PowerShell prompt in this directory. Setup builds the executable if needed, detects the routed adapter, asks for the server IPv4 address, port and protocol, and runs diagnostics. The manual procedure follows.
+
 Open a Visual Studio Native Tools PowerShell prompt for x64 or ARM64, with the Windows SDK installed. From this directory:
 
     .\scripts\Build.ps1

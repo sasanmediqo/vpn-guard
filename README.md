@@ -15,6 +15,17 @@ Clone the repository:
 
 Use a local admin console on a disposable or recoverable system for the first live trial. Have the offline rollback command available before applying firewall changes.
 
+## Guided setup
+
+Connect the VPN before starting. The wizard finds the active tunnel and asks for the server IPv4 address, port and protocol. It stages the files and runs diagnostics. Starting the timed firewall trial is a separate step.
+
+| Platform | Run from the repository root |
+|---|---|
+| macOS with Command Line Tools | `./macos/setup.sh` |
+| Windows with Visual Studio C++ Build Tools and Windows SDK | `.\windows\scripts\Setup.ps1` in an elevated native x64 or ARM64 Visual Studio Tools PowerShell prompt |
+
+Use the platform sections below for manual setup, trial activation, and offline recovery.
+
 ## Install on macOS
 
 1. Install the Xcode Command Line Tools if Clang is missing. Start with the stock Apple PF configuration, PF disabled and an empty PF state table. The installer expects a Network Extension VPN that reports its exact connected interface and uses a pinned IPv4 peer.
