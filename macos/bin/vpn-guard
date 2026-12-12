@@ -1,0 +1,281 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 077
+dir=/var/db/vpn-guard
+anchor=com.local.vpn-guard
+anchor_file=/etc/pf.anchors/$anchor
+plist=/Library/LaunchDaemons/$anchor.plist
+domain=system/$anchor
+watch=com.local.vpn-guard-recovery
+watch_plist=/Library/LaunchDaemons/$watch.plist
+self=/usr/local/sbin/vpn-guard
+here=$(cd "$(dirname "$0")" && pwd)
+root_file=/etc/pf.conf
+line='anchor "com.local.vpn-guard" quick'
+loadline='load anchor "com.local.vpn-guard" from "/etc/pf.anchors/com.local.vpn-guard"'
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+root() { [[ $EUID == 0 ]] || fail 'Run this command with sudo.'; }
+ipv4() {
+    [[ $1 =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    for octet in "${BASH_REMATCH[@]:1}"; do (( octet < 256 )) || return 1; done
+}
+profile() {
+    service_uuid= endpoint_ipv4= endpoint_port= endpoint_protocol= tunnel_ipv4=
+    local key value seen=' '
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+        [[ -z $key || $key == \#* ]] && continue
+        case $key in service_uuid|endpoint_ipv4|endpoint_port|endpoint_protocol|tunnel_ipv4) ;; *) return 1;; esac
+        [[ $seen != *" $key "* ]] || return 1
+        seen="$seen$key "
+        printf -v "$key" '%s' "$value"
+    done < "${1:-$dir/vpn-guard.conf}"
+    [[ $service_uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] &&
+        ipv4 "$endpoint_ipv4" && ipv4 "$tunnel_ipv4" &&
+        [[ $endpoint_ipv4 != 0.* && $endpoint_ipv4 != 127.* && $endpoint_ipv4 != 169.254.* ]] &&
+        (( ${endpoint_ipv4%%.*} < 224 )) &&
+        [[ $endpoint_port =~ ^[1-9][0-9]{0,4}$ ]] && (( endpoint_port <= 65535 )) &&
+        [[ $endpoint_protocol == tcp || $endpoint_protocol == udp ]]
+}
+iface() { route -n get "$@" 2>/dev/null | awk '$1 == "interface:" {print $2; exit}'; }
+discover() {
+    local report candidate first second
+    tunnel= underlay=
+    underlay=$(iface -inet "$endpoint_ipv4") || underlay=
+    [[ $underlay =~ ^en[0-9]+$ ]] || underlay=
+    report=$(scutil --nc status "$service_uuid" 2>/dev/null) || return 0
+    [[ $report == Connected$'\n'* ]] || return 0
+    candidate=$(awk '$1 == "InterfaceName" && $2 == ":" {print $3}' <<< "$report" | sort -u)
+    [[ $candidate =~ ^utun[0-9]+$ && -n $underlay ]] || return 0
+    ifconfig "$candidate" 2>/dev/null | awk -v ip="$tunnel_ipv4" '$1=="inet" && $2==ip {ok=1} END {exit !ok}' || return 0
+    first=$(iface -inet 1.0.0.1) || return 0
+    second=$(iface -inet 208.67.222.222) || return 0
+    [[ $first == "$candidate" && $second == "$candidate" ]] && tunnel=$candidate
+    return 0
+}
+rules() {
+    echo 'pass quick on lo0 all no state'
+    if [[ -n ${tunnel:-} ]]; then
+        printf 'pass out quick on %s inet from %s to any no state\n' "$tunnel" "$tunnel_ipv4"
+        printf 'pass in quick on %s inet from any to %s no state\n' "$tunnel" "$tunnel_ipv4"
+    fi
+    if [[ -n ${underlay:-} ]]; then
+        printf 'pass out quick on %s inet proto %s from (%s) to %s port %s no state\n' "$underlay" "$endpoint_protocol" "$underlay" "$endpoint_ipv4" "$endpoint_port"
+        printf 'pass in quick on %s inet proto %s from %s port %s to (%s) no state\n' "$underlay" "$endpoint_protocol" "$endpoint_ipv4" "$endpoint_port" "$underlay"
+    fi
+    # IPv4 DHCP broadcast bootstrap, including on a newly attached Ethernet interface.
+    echo 'pass out quick inet proto udp from 0.0.0.0 port 68 to 255.255.255.255 port 67 no state'
+    echo 'pass in quick inet proto udp from any port 67 to 255.255.255.255 port 68 no state'
+    echo 'block drop quick all'
+}
+has_hook() { pfctl -sr 2>/dev/null | awk -v hook="$line" 'NR==1 && ($0==hook || $0==hook " all"){ok=1} END{exit !ok}' ; }
+preflight_root() {
+    local live files
+    live=$(pfctl -sr)
+    [[ -z $live || $live == 'anchor "com.apple/*" all' ]] || fail 'Unexpected active main filter rules. Refusing to replace them.'
+    files=$(awk 'NF && $1 !~ /^#/ {print}' "$root_file")
+    [[ $files == $'scrub-anchor "com.apple/*"\nnat-anchor "com.apple/*"\nrdr-anchor "com.apple/*"\ndummynet-anchor "com.apple/*"\nanchor "com.apple/*"\nload anchor "com.apple" from "/etc/pf.anchors/com.apple"' ]] ||
+        fail 'Expected stock /etc/pf.conf. Review customized PF policy separately.'
+    live=$(pfctl -a 'com.apple/*' -sr)
+    if grep -Eq '^[[:space:]]*(pass|block|match)[[:space:]]' <<< "$live"; then
+        fail 'Active Apple or third-party child filter rules need coexistence review.'
+    fi
+}
+enable_ref() {
+    local out token
+    if [[ -s $dir/token ]]; then
+        token=$(cat "$dir/token")
+        if pfctl -s References 2>/dev/null | awk -v token="$token" '{for(i=1;i<=NF;i++) if ($i==token) ok=1} END {exit !ok}'; then return; fi
+    fi
+    out=$(pfctl -E 2>&1) || fail "$out"
+    token=$(awk '/Token[[:space:]]*:/ {print $NF}' <<< "$out")
+    [[ $token =~ ^[0-9]+$ ]] || fail 'Could not record the PF enable token.'
+    printf '%s\n' "$token" > "$dir/token"
+}
+replace_main() {
+    local staging
+    staging=$(mktemp /etc/.vpn-guard-pf.XXXXXXXX)
+    install -o root -g wheel -m 644 "$1" "$staging"
+    mv -f "$staging" "$root_file"
+}
+snapshot() {
+    local backup
+    backup=$(mktemp -d "$dir/backup.XXXXXXXX")
+    cp -p "$root_file" "$backup/pf.conf"
+    pfctl -sa > "$backup/pf-state.txt" 2>&1
+    printf '%s\n' "$backup" > "$dir/backup"
+}
+stage() {
+    root
+    local config=${1:-} source=$here/..
+    [[ -f $config ]] || fail 'Usage: sudo ./bin/vpn-guard install ./vpn-guard.conf'
+    if [[ -d $dir ]]; then cmp -s "$config" "$dir/vpn-guard.conf" || fail 'Already installed. Use reload with a replacement config.'; return; fi
+    [[ ! -e $self && ! -e $plist && ! -e $watch_plist && ! -e $anchor_file ]] || fail 'Existing VPN Guard path needs review.'
+    install -d -o root -g wheel -m 700 "$dir"
+    install -o root -g wheel -m 600 "$config" "$dir/vpn-guard.conf"
+    if ! profile; then rm -f "$dir/vpn-guard.conf"; rmdir "$dir"; fail 'Invalid configuration.'; fi
+    if ! /usr/bin/clang -std=c11 -Wall -Wextra -Werror -O2 "$source/bin/route-watch.c" -o "$dir/route-watch"; then
+        rm -f "$dir/vpn-guard.conf"; rmdir "$dir"; fail 'Could not build the route watcher.'
+    fi
+    [[ ! -L /usr/local/sbin && ! -L /usr/local ]] || fail 'Unexpected executable directory symlink.'
+    if [[ ! -d /usr/local/sbin ]]; then install -d -o root -g wheel -m 755 /usr/local/sbin; fi
+    for parent in /usr/local /usr/local/sbin; do
+        [[ $(stat -f %u "$parent") == 0 ]] || fail "Untrusted executable directory: $parent"
+        mode=$(stat -f %Lp "$parent")
+        (( (8#$mode & 022) == 0 )) || fail "Writable executable directory: $parent"
+    done
+    install -o root -g wheel -m 755 "$0" "$self"
+    for file in "$source"/launchd/*.plist; do
+        plutil -lint "$file"
+        install -o root -g wheel -m 644 "$file" "/Library/LaunchDaemons/${file##*/}"
+    done
+    install -o root -g wheel -m 600 "$source/config/pf-anchor.conf" "$dir/boot.pf"
+    echo 'Staged. No live PF policy was changed.'
+}
+reconcile() {
+    root
+    [[ -f $dir/armed ]] || return 0
+    if ! has_hook; then logger -t vpn-guard 'PF anchor hook missing; protection needs administrator intervention'; return 1; fi
+    enable_ref
+    local tunnel= underlay= tmp
+    if profile; then discover; fi
+    tmp=$(mktemp "$dir/rules.XXXXXXXX")
+    rules > "$tmp"
+    if [[ -s $dir/current.rules && -s $dir/current.live ]] && cmp -s "$tmp" "$dir/current.rules" &&
+       pfctl -a "$anchor" -sr > "$dir/observed.live" && cmp -s "$dir/observed.live" "$dir/current.live"; then
+        rm -f "$tmp"
+    elif pfctl -a "$anchor" -nf "$tmp" && pfctl -a "$anchor" -f "$tmp"; then
+        mv "$tmp" "$dir/current.rules"
+        pfctl -a "$anchor" -sr > "$dir/current.live"
+        printf 'Reconciled %s; tunnel=%s underlay=%s\n' "$(date -u)" "${tunnel:-none}" "${underlay:-none}"
+    else
+        rm -f "$tmp"
+        pfctl -a "$anchor" -f "$dir/boot.pf"
+        return 1
+    fi
+}
+restore() {
+    root
+    rm -f "$dir/armed"
+    launchctl bootout "$domain" 2>/dev/null || :
+    if [[ -f $dir/backup ]]; then
+        local backup
+        backup=$(cat "$dir/backup")
+        if grep -Fxq "$line" "$root_file"; then
+            [[ -f $dir/applied.pf ]] && cmp -s "$root_file" "$dir/applied.pf" ||
+                fail 'PF config changed after activation. Review backup before removing the hook.'
+            pfctl -R -f "$backup/pf.conf"
+            replace_main "$backup/pf.conf"
+        fi
+        pfctl -a "$anchor" -F rules
+    fi
+    if [[ -s $dir/token ]]; then
+        pfctl -X "$(cat "$dir/token")"
+        rm -f "$dir/token"
+    fi
+    rm -f "$anchor_file" "$dir/trial" "$dir/backup" "$dir/applied.pf" "$dir/current.rules" "$dir/current.live"
+}
+enable() {
+    root
+    [[ -f $dir/armed ]] && { echo 'Already armed.'; return; }
+    [[ ${1:-} == --approve-live ]] || fail 'Use --approve-live from a local console.'
+    [[ ! -e $dir/trial ]] || fail 'A trial is pending; run rollback.'
+    profile || fail 'Invalid or missing configuration.'
+    discover; [[ -n $tunnel ]] || fail 'VPN service, tunnel address and routes could not be verified.'
+    preflight_root
+    # Initial activation refuses existing states instead of flushing unrelated connections.
+    [[ -z $(pfctl -ss) ]] || fail 'Existing PF states could bypass the anchor. Retry on an isolated target without active states.'
+    pfctl -s info | awk '$1=="Status:" && $2=="Disabled"{ok=1} END{exit !ok}' ||
+        fail 'PF is already enabled by another component. Initial activation requires an isolated target with PF disabled.'
+    snapshot
+    trap 'code=$?; trap - EXIT; if (( code != 0 )); then restore || :; fi; exit "$code"' EXIT
+    install -o root -g wheel -m 600 "$dir/boot.pf" "$anchor_file"
+    awk -v hook="$line" -v include="$loadline" '
+        /^anchor "com.apple\/\*"/ {print hook}
+        {print}
+        END {print include}' "$root_file" > "$dir/applied.pf"
+    pfctl -nf "$dir/applied.pf"
+    date +%s > "$dir/trial"
+    launchctl bootout "system/$watch" 2>/dev/null || :
+    rm -f "$dir/watchdog-ready"
+    launchctl bootstrap system "$watch_plist"
+    local attempt
+    for attempt in {1..15}; do [[ ! -f $dir/watchdog-ready ]] || break; sleep 1; done
+    [[ -f $dir/watchdog-ready ]] || fail 'Independent rollback job did not acknowledge readiness.'
+    replace_main "$dir/applied.pf"
+    pfctl -R -f "$root_file"
+    has_hook || fail 'PF did not install the expected first filter hook.'
+    enable_ref
+    touch "$dir/armed"
+    reconcile
+    launchctl bootstrap system "$plist"
+    trap - EXIT
+    echo 'Trial active for up to ten minutes. Capture and verify traffic, then run confirm --capture-verified.'
+}
+watchdog() {
+    root
+    touch "$dir/watchdog-ready"
+    [[ -f $dir/trial ]] || return 0
+    local start now
+    start=$(cat "$dir/trial")
+    now=$(date +%s)
+    if (( now < start || now - start >= 600 )); then restore; fi
+}
+case ${1:-status} in
+watchdog) root; touch "$dir/watchdog-ready";;
+esac
+case ${1:-status} in
+enable|disable|rollback|reload|confirm|reconcile|watchdog|uninstall)
+    root
+    [[ -d $dir ]] || fail 'VPN Guard is not staged.'
+    exec 9>> "$dir/lifecycle.lock"
+    lockf -t 20 9 || fail 'Unable to acquire VPN Guard lifecycle lock.'
+    ;;
+esac
+case ${1:-status} in
+install) stage "${2:-}";;
+enable) enable "${2:-}";;
+disable|rollback) restore;;
+confirm)
+    root
+    [[ ${2:-} == --capture-verified && -f $dir/trial && -f $dir/armed ]] || fail 'An active trial and capture verification are required.'
+    profile && discover && [[ -n $tunnel ]] && has_hook || fail 'VPN or PF is unavailable.'
+    (( $(date +%s) - $(cat "$dir/trial") < 600 )) || fail 'Trial expired.'
+    rm -f "$dir/trial"; launchctl bootout "system/$watch" 2>/dev/null || :
+    ;;
+reconcile) reconcile;;
+watchdog) watchdog;;
+reload)
+    root
+    if [[ -n ${2:-} ]]; then
+        cp "$dir/vpn-guard.conf" "$dir/previous.conf"
+        install -o root -g wheel -m 600 "$2" "$dir/vpn-guard.conf.new"
+        if ! profile "$dir/vpn-guard.conf.new"; then rm -f "$dir/vpn-guard.conf.new"; fail 'Invalid replacement config.'; fi
+        mv "$dir/vpn-guard.conf.new" "$dir/vpn-guard.conf"
+    fi
+    reconcile
+    ;;
+status|doctor|test)
+    sw_vers; scutil --nc list
+    printf 'Guard intent: '; if [[ -f $dir/armed ]]; then echo armed; else echo 'disabled or inaccessible'; fi
+    if [[ $EUID == 0 ]]; then
+        pfctl -s info
+        pfctl -a "$anchor" -sr
+        if profile; then discover; printf 'Verified tunnel: %s; underlay: %s\n' "${tunnel:-none}" "${underlay:-none}"; fi
+        launchctl print "$domain" 2>/dev/null | head -20 || :
+    fi
+    if [[ ${1:-status} == test ]]; then
+        root; has_hook && [[ -n ${tunnel:-} ]] || fail 'Active PF hook and verified VPN required.'
+        echo 'Local readiness passed. See tests/ACCEPTANCE.md for physical-egress verification.'
+    fi
+    ;;
+logs) root; if [[ -f $dir/service.log ]]; then tail -100 "$dir/service.log"; fi;;
+uninstall)
+    restore
+    launchctl bootout "system/$watch" 2>/dev/null || :
+    rm -f "$plist" "$watch_plist" "$self"
+    mv "$dir" "$dir-archive-$(date +%s)"
+    ;;
+*) fail 'Commands: install enable disable status doctor logs reload test confirm rollback uninstall';;
+esac

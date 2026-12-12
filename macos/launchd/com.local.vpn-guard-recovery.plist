@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.local.vpn-guard-recovery</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/sbin/vpn-guard</string>
+		<string>watchdog</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/var/db/vpn-guard/service.log</string>
+	<key>StandardOutPath</key>
+	<string>/var/db/vpn-guard/service.log</string>
+	<key>StartInterval</key>
+	<integer>15</integer>
+</dict>
+</plist>
